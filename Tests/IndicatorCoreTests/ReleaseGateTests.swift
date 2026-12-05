@@ -52,6 +52,14 @@ import Testing
         #expect(result == .noSession)
     }
 
+    @Test func interpretsExplicitNoSessionMessage() {
+        let result = SessionProbe.interpret(exitCode: 1, stdout: "", stderr: "current-session-path: Pro Tools reports no open session.\n", timedOut: false)
+        #expect(result == .noSession)
+        // Same words with another exit code are not trusted.
+        #expect(SessionProbe.interpret(exitCode: 2, stdout: "", stderr: "Pro Tools reports no open session.", timedOut: false)
+            != .noSession)
+    }
+
     @Test func interpretsOtherFailuresAsUnverified() {
         #expect(SessionProbe.interpret(exitCode: 1, stdout: "", stderr: "connectionFailed\n", timedOut: false)
             == .failed("session check failed (exit 1: connectionFailed)"))

@@ -108,6 +108,10 @@ public enum SessionProbe {
         if exitCode == 1, stderr.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("Usage:") {
             return .noSession
         }
+        // Newer probe builds say so explicitly: "current-session-path: Pro Tools reports no open session."
+        if exitCode == 1, stderr.contains("reports no open session") {
+            return .noSession
+        }
         if stderr.contains("hostUnreachable") {
             return .hostUnreachable("Pro Tools did not answer (hostUnreachable)")
         }
