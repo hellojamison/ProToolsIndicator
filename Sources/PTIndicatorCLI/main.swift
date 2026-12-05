@@ -73,61 +73,12 @@ func printStatus(_ status: IndicatorStatus) {
     }
 }
 
-/// Asks Pro Tools, read-only via PTSL, whether a session is open. Never blocks more than ~11 s.
-func runSessionProbe(timeout: TimeInterval = 10) -> SessionProbeResult {
-    let environmentPath = ProcessInfo.processInfo.environment["PT_INDICATOR_SESSION_PROBE"]
-    let path = (environmentPath?.isEmpty == false) ? environmentPath! : SessionProbe.defaultExecutablePath
-    guard FileManager.default.isExecutableFile(atPath: path) else {
-        return .failed("session check tool not found at \(path)")
-    }
-
-    let scratch = FileManager.default.temporaryDirectory
-        .appendingPathComponent("pt-indicator-probe-\(UUID().uuidString)", isDirectory: true)
-    do {
-        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
-    } catch {
-        return .failed("could not prepare session check: \(error.localizedDescription)")
-    }
-    defer { try? FileManager.default.removeItem(at: scratch) }
-    let stdoutURL = scratch.appendingPathComponent("stdout")
-    let stderrURL = scratch.appendingPathComponent("stderr")
-    FileManager.default.createFile(atPath: stdoutURL.path, contents: nil)
-    FileManager.default.createFile(atPath: stderrURL.path, contents: nil)
-
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: path)
-    process.arguments = ["current-session-path"]
-    process.standardInput = FileHandle.nullDevice
-    do {
-        process.standardOutput = try FileHandle(forWritingTo: stdoutURL)
-        process.standardError = try FileHandle(forWritingTo: stderrURL)
-        try process.run()
-    } catch {
-        return .failed("could not start session check: \(error.localizedDescription)")
-    }
-
-    let deadline = Date().addingTimeInterval(timeout)
-    while process.isRunning && Date() < deadline {
-        Thread.sleep(forTimeInterval: 0.05)
-    }
-    var timedOut = false
-    if process.isRunning {
-        timedOut = true
-        process.terminate()
-        let killDeadline = Date().addingTimeInterval(1)
-        while process.isRunning && Date() < killDeadline {
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-    }
-
-    let stdoutText = (try? String(contentsOf: stdoutURL, encoding: .utf8)) ?? ""
-    let stderrText = (try? String(contentsOf: stderrURL, encoding: .utf8)) ?? ""
-    return SessionProbe.interpret(
-        exitCode: process.isRunning ? nil : process.terminationStatus,
-        stdout: stdoutText,
-        stderr: stderrText,
-        timedOut: timedOut
+/// The one session check used by `release` and `check-session`. Read-only; never blocks more than ~11 s.
+func currentSessionCheck() -> SessionCheckOutcome {
+    SessionCheck.run(
+        detectRunning: { ProToolsDetector.running()?.name },
+        locator: SessionProbeLocator(),
+        timeout: 10
     )
 }
 
@@ -211,8 +162,17 @@ case "release":
         }
 
         // The session check runs outside the queue lock so other agents are never blocked on it.
-        let proToolsRunning = ProToolsDetector.running() != nil
-        let probe: SessionProbeResult? = (closeout.claimsClosed && proToolsRunning) ? runSessionProbe() : nil
+        // It is only needed when the closeout claims closed. Pro Tools not running needs no tool call.
+        let check: SessionCheckOutcome? = closeout.claimsClosed ? currentSessionCheck() : nil
+        let proToolsRunning: Bool
+        let probe: SessionProbeResult?
+        switch check {
+        case nil: proToolsRunning = true; probe = nil
+        case .notRunning?: proToolsRunning = false; probe = nil
+        case .noSession?: proToolsRunning = true; probe = .noSession
+        case .sessionOpen(_, let path)?: proToolsRunning = true; probe = .sessionOpen(path: path)
+        case .couldNotCheck(let reason)?: proToolsRunning = true; probe = .failed(reason)
+        }
         switch ReleaseGate.decide(outcome: closeout, proToolsRunning: proToolsRunning, probe: probe) {
         case .refuse(let path):
             fputs("pt-indicator: \(ReleaseGate.refusalMessage(openSessionPath: path, outcome: closeout))\n", stderr)
@@ -248,19 +208,12 @@ case "cancel":
 case "check-session":
     // Read-only: reports whether Pro Tools has a session open, the same check release uses.
     guard arguments.count == 1 else { usage() }
-    guard let running = ProToolsDetector.running() else {
-        print("Pro Tools is not running; no session is open.")
-        exit(0)
-    }
-    switch runSessionProbe() {
-    case .sessionOpen(let path):
-        print("Session open: \(path)")
-        exit(5)
-    case .noSession:
-        print("\(running.name) is running with no session open.")
-    case .failed(let reason):
-        fputs("pt-indicator: could not check for an open session (\(reason))\n", stderr)
-        exit(6)
+    let outcome = currentSessionCheck()
+    print(outcome.message)
+    switch outcome {
+    case .notRunning, .noSession: break
+    case .sessionOpen: exit(5)
+    case .couldNotCheck: exit(6)
     }
 
 case "status", "queue":

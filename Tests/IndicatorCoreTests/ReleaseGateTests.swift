@@ -77,3 +77,76 @@ import Testing
         #expect(report.verification == nil)
     }
 }
+
+@Suite struct SessionCheckTests {
+    static func locator(found: Bool) -> SessionProbeLocator {
+        SessionProbeLocator(
+            environment: [:],
+            home: URL(fileURLWithPath: "/h"),
+            supportDirectory: URL(fileURLWithPath: "/s"),
+            isExecutable: { _ in found },
+            readText: { _ in nil }
+        )
+    }
+
+    @Test func notRunningNeverCallsTheTool() {
+        var called = false
+        let outcome = SessionCheck.run(detectRunning: { nil }, locator: Self.locator(found: false), timeout: 1,
+                                       runProbe: { _, _ in called = true; return .noSession })
+        #expect(outcome == .notRunning)
+        #expect(outcome.message == "Pro Tools not running")
+        #expect(!called)
+    }
+
+    @Test func runningNoSession() {
+        let outcome = SessionCheck.run(detectRunning: { "Pro Tools" }, locator: Self.locator(found: true), timeout: 1,
+                                       runProbe: { _, _ in .noSession })
+        #expect(outcome.message == "running, no session open")
+    }
+
+    @Test func runningWithSession() {
+        let outcome = SessionCheck.run(detectRunning: { "Pro Tools" }, locator: Self.locator(found: true), timeout: 1,
+                                       runProbe: { _, _ in .sessionOpen(path: "/x/A.ptx") })
+        #expect(outcome.message == "running, session /x/A.ptx open")
+    }
+
+    @Test func hostUnreachableAfterQuitMeansNotRunning() {
+        var calls = 0
+        let outcome = SessionCheck.run(detectRunning: { calls += 1; return calls == 1 ? "Pro Tools" : nil },
+                                       locator: Self.locator(found: true), timeout: 1,
+                                       runProbe: { _, _ in .hostUnreachable("x") })
+        #expect(outcome == .notRunning)
+    }
+
+    @Test func hostUnreachableWhileRunningCouldNotCheck() {
+        let outcome = SessionCheck.run(detectRunning: { "Pro Tools" }, locator: Self.locator(found: true), timeout: 1,
+                                       runProbe: { _, _ in .hostUnreachable("Pro Tools did not answer (hostUnreachable)") })
+        #expect(outcome.message == "couldn't check: Pro Tools did not answer (hostUnreachable)")
+    }
+
+    @Test func interpretsHostUnreachableStderr() {
+        let result = SessionProbe.interpret(exitCode: 1, stdout: "", stderr: "hostUnreachable(\"The operation couldn't be completed. (GRPCCore.RPCError error 1.)\")\n", timedOut: false)
+        #expect(result == .hostUnreachable("Pro Tools did not answer (hostUnreachable)"))
+    }
+
+    @Test func missingToolIsReportedClearly() {
+        let outcome = SessionCheck.run(detectRunning: { "Pro Tools" }, locator: Self.locator(found: false), timeout: 1,
+                                       runProbe: { _, _ in Issue.record("must not run"); return .noSession })
+        guard case .couldNotCheck(let reason) = outcome else { Issue.record("expected couldNotCheck"); return }
+        #expect(reason.contains("not found"))
+        #expect(reason.contains("PT_INDICATOR_SESSION_PROBE"))
+    }
+
+    @Test func locatorOrderEnvConfigInstalledFallbacks() {
+        let locator = SessionProbeLocator(
+            environment: ["PT_INDICATOR_SESSION_PROBE": "/env/tool"],
+            home: URL(fileURLWithPath: "/h"),
+            supportDirectory: URL(fileURLWithPath: "/s"),
+            isExecutable: { $0 == "/h/Projects/ptxExtractor/Runtime/.build/debug/ptx-track-group-live-matrix" },
+            readText: { _ in "/cfg/tool\n" }
+        )
+        let list = locator.candidates()
+        #expect(Array(list.prefix(3)) == ["/env/tool", "/cfg/tool", "/s/bin/ptx-track-group-live-matrix"])
+        #expect(locator.locate() == "/h/Projects/ptxExtractor/Runtime/.build/debug/ptx-track-group-live-matrix")
+    }
+}

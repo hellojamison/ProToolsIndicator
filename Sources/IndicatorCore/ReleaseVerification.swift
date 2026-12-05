@@ -5,6 +5,8 @@ import Foundation
 public enum SessionProbeResult: Equatable, Sendable {
     case sessionOpen(path: String)
     case noSession
+    /// The probe could not reach Pro Tools' PTSL host (Pro Tools starting, quitting or gone).
+    case hostUnreachable(String)
     /// The probe was missing, timed out or failed; the string says why.
     case failed(String)
 }
@@ -62,6 +64,8 @@ public enum ReleaseGate {
             return .accept(verification: .noSessionOpen, note: nil)
         case .failed(let reason):
             return .accept(verification: .notVerified, note: reason)
+        case .hostUnreachable(let reason):
+            return .accept(verification: .notVerified, note: reason)
         case nil:
             return .accept(verification: .notVerified, note: "session check was not run")
         }
@@ -78,13 +82,6 @@ public enum ReleaseGate {
 }
 
 public enum SessionProbe {
-    /// Default probe: ptxExtractor's read-only `current-session-path` command.
-    public static var defaultExecutablePath: String {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Documents/Projects/ptxExtractor/Runtime/.build/debug/ptx-track-group-live-matrix")
-            .path
-    }
-
     /// Interprets the probe's output.
     /// Open session: exit 0 and JSON `{"session_path": "..."}`.
     /// No session: ptx-track-group-live-matrix exits 1 and prints its usage text
@@ -110,6 +107,9 @@ public enum SessionProbe {
         }
         if exitCode == 1, stderr.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("Usage:") {
             return .noSession
+        }
+        if stderr.contains("hostUnreachable") {
+            return .hostUnreachable("Pro Tools did not answer (hostUnreachable)")
         }
         let firstLine = stderr.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
         let detail = firstLine.isEmpty ? "exit \(exitCode)" : "exit \(exitCode): \(firstLine.prefix(160))"
